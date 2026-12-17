@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; media-src blob: mediastream:; img-src data: blob:; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>Interview Hub recorder</title>
+<!--
+  Interview Hub recorder page.
+  Chrome doesn't let Apps Script web apps use the camera or microphone, so Interview Hub opens this page in its
+  own window. It records video and runs the live transcript, and sends both back to the Interview Hub window
+  that opened it. Interview Hub saves them to Google Drive and the Sheet with its usual server checks.
+  This page stores nothing, has no server and talks only to the Interview Hub window that opened it.
+  Host it on any plain https site you control, for example GitHub Pages (see SETUP.md).
+-->
+<style>
+  :root { --navy:#0A1F5C; --royal:#1F4FD8; --sky:#4A7DFF; --gold:#C9A227; --ink:#0D1B3D; --muted:#5B6B8C; --line:#DCE4F5; --red:#D64545; --green:#1E9E6A; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: Futura, "Futura PT", "Century Gothic", "Trebuchet MS", Arial, sans-serif; color: var(--ink); background: #F5F8FF; }
+  header { background: linear-gradient(120deg, var(--navy), var(--royal)); color: #fff; padding: 14px 18px; }
+  header h1 { margin: 0; font-size: 18px; letter-spacing: .3px; }
+  header .sub { font-size: 13px; opacity: .85; margin-top: 2px; }
+  main { padding: 14px 16px 24px; }
+  .card { background: #fff; border: 1px solid var(--line); border-radius: 14px; padding: 14px; margin-bottom: 12px; box-shadow: 0 2px 10px rgba(10,31,92,.06); }
+  h2 { font-size: 15px; margin: 0 0 10px; color: var(--navy); }
+  video { width: 100%; border-radius: 10px; background: #0A1F5C; aspect-ratio: 16 / 9; display: block; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
+  button, .btn { font: inherit; font-size: 14px; border: 0; border-radius: 10px; padding: 9px 14px; cursor: pointer; background: var(--royal); color: #fff; text-decoration: none; display: inline-block; }
+  button.red { background: var(--red); } button.ghost, .btn.ghost { background: #EEF3FF; color: var(--navy); }
+  button:disabled { opacity: .5; cursor: default; }
+  .msg { font-size: 14px; line-height: 1.45; padding: 10px 12px; border-radius: 10px; background: #EEF3FF; margin-top: 10px; }
+  .msg.err { background: #FDECEC; color: #8A1F1F; } .msg.ok { background: #E7F6EF; color: #145C3F; }
+  .msg ol { margin: 6px 0 0 18px; padding: 0; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--red); display: inline-block; animation: p 1s infinite; }
+  @keyframes p { 50% { opacity: .3; } }
+  .timer { font-weight: bold; font-size: 16px; }
+  .tr { font-size: 14px; line-height: 1.5; max-height: 160px; overflow: auto; white-space: pre-wrap; }
+  .tr .i { color: var(--muted); }
+  .muted { color: var(--muted); font-size: 13px; }
+  .take { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 14px; padding: 8px 0; border-top: 1px solid var(--line); }
+  .take:first-child { border-top: 0; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Interview Hub recorder</h1>
+  <div class="sub" id="who">Waiting for Interview Hub…</div>
+</header>
+<main>
+  <div id="noOpener" class="card hidden">
+    <h2>Open this page from Interview Hub</h2>
+    <div class="msg">This recorder works only when Interview Hub opens it. In Interview Hub, open a candidate, go to the Stage 2 tab and press <b>Turn on camera</b> or <b>Live transcript</b>.</div>
+  </div>
+
+  <div id="videoCard" class="card hidden">
+    <h2>Camera</h2>
+    <video id="preview" playsinline muted></video>
+    <div class="row" id="videoCtl"></div>
+    <div id="videoMsg"></div>
+  </div>
+
+  <div id="trCard" class="card hidden">
+    <h2>Live transcript</h2>
+    <div class="tr" id="trText"><span class="muted">The transcript appears here and in Interview Hub.</span></div>
+    <div class="row" id="trCtl"></div>
+    <div id="trMsg"></div>
+  </div>
+
+  <div id="takesCard" class="card hidden">
+    <h2>Recordings from this window</h2>
+    <div id="takes"></div>
+  </div>
+
+  <p class="muted">Keep this window open during the session. You can move it beside Interview Hub. Nothing is stored on this website.</p>
+</main>
+<script>
+(function () {
+  'use strict';
+  // Interview Hub runs on Google's Apps Script servers, which always use addresses like
+  // https://n-abc123-0lu-script.googleusercontent.com. Only that window may talk to this page.
+  var APP_ORIGIN = /^https:\/\/[a-z0-9-]+-script\.googleusercontent\.com$/;
+  var MIMES = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm', 'video/mp4'];
+
+  var appOrigin = '', cfg = null, readyTimer = null;
+  var stream = null, rec = null, chunks = [], recRef = '', recType = '', secs = 0, tick = null;
+  var vState = 'off';            // off, starting, on, recording, sending, error
+  var trOn = false, sr = null, finals = '', interim = '', trState = 'off';
+  var takes = [];                // { id, blob, url, status, ok }
+
+  function $(id) { return document.getElementById(id); }
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
+  function fmt(s) { return Math.floor(s / 60) + ':' + ('0' + (s % 60)).slice(-2); }
+  function opener() { try { return window.opener && !window.opener.closed ? window.opener : null; } catch (e) { return null; } }
+  function post(msg) { var o = opener(); if (!o || !appOrigin) return false; try { o.postMessage(msg, appOrigin); return true; } catch (e) { return false; } }
+  function state() { post({ type: 'ih-state', video: vState, secs: secs, transcript: trState }); }
+  function show(el, on) { $(el).classList.toggle('hidden', !on); }
+  function note(el, html, kind) { $(el).innerHTML = html ? '<div class="msg ' + (kind || '') + '">' + html + '</div>' : ''; }
+
+  function isMac() { return /Mac/i.test(navigator.platform || navigator.userAgent); }
+  function osSteps(what) {
+    var w = what === 'camera' ? 'Camera' : 'Microphone';
+    return isMac() ?
+      'On a Mac, open System Settings > Privacy &amp; Security > ' + w + ', turn on Google Chrome, then quit and reopen Chrome.' :
+      'On Windows, open Settings > Privacy &amp; security > ' + w + ', turn on access for apps and for desktop apps, then reload this window.';
+  }
+  function blockedHelp(e, what) {
+    var n = (e && e.name) || '';
+    if (n === 'NotFoundError' || n === 'OverconstrainedError') return Promise.resolve('No ' + (what === 'camera' ? 'camera or microphone' : 'microphone') + ' was found. Plug one in, then press the button again.');
+    if (n === 'NotReadableError' || n === 'AbortError') return Promise.resolve('The ' + what + ' is being used by another app (for example Teams or Zoom). Close that app, then press the button again.');
+    if (n !== 'NotAllowedError' && n !== 'SecurityError' && n !== 'not-allowed' && n !== 'service-not-allowed') return Promise.resolve('The ' + what + ' could not start (' + esc(n || 'unknown') + ').');
+    var q = navigator.permissions && navigator.permissions.query ? function (name) { return navigator.permissions.query({ name: name }).then(function (s) { return s.state; }, function () { return 'unknown'; }); } : function () { return Promise.resolve('unknown'); };
+    return Promise.all([q('camera'), q('microphone')]).then(function (st) {
+      var denied = what === 'camera' ? (st[0] === 'denied' || st[1] === 'denied') : st[1] === 'denied';
+      if (denied) return 'Chrome has the ' + (what === 'camera' ? 'camera or microphone' : 'microphone') + ' blocked for this page.<ol>' +
+        '<li>Click the icon at the left end of the address bar of this window.</li>' +
+        '<li>Set ' + (what === 'camera' ? 'Camera and Microphone' : 'Microphone') + ' to Allow.</li><li>Reload this window.</li></ol>';
+      if (/dismiss/i.test((e && e.message) || '')) return 'The permission prompt was closed. Press the button again and choose Allow.';
+      return 'Your computer blocked the ' + what + ' for Chrome. ' + osSteps(what);
+    });
+  }
+
+  /* ---------- camera and recording ---------- */
+  function renderVideo() {
+    var c = $('videoCtl');
+    if (vState === 'recording') c.innerHTML = '<span class="dot"></span><span class="timer" id="timer">' + fmt(secs) + '</span><button class="red" id="stopBtn">■ Stop recording</button>';
+    else if (vState === 'on') c.innerHTML = '<button class="red" id="recBtn">● Start recording</button><button class="ghost" id="offBtn">Turn camera off</button>';
+    else if (vState === 'starting') c.innerHTML = '<span class="muted">Starting the camera… If Chrome asks, choose Allow.</span>';
+    else if (vState === 'sending') c.innerHTML = '<span class="muted">Sending the recording to Interview Hub…</span>';
+    else c.innerHTML = '<button id="camBtn">◉ Turn on camera</button>';
+    var v = $('preview');
+    if (stream && v.srcObject !== stream) { v.srcObject = stream; v.play().catch(function () {}); }
+    if (!stream) v.srcObject = null;
+  }
+  function startCamera() {
+    if (stream || vState === 'starting') return;
+    show('videoCard', true);
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
+      vState = 'error'; renderVideo(); note('videoMsg', 'This browser can’t record video. Use Google Chrome or Microsoft Edge.', 'err'); state(); return;
+    }
+    vState = 'starting'; renderVideo(); note('videoMsg', ''); state();
+    navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 640 }, height: { ideal: 360 } }, audio: true }).then(function (s) {
+      stream = s; vState = 'on'; renderVideo(); state();
+    }).catch(function (e) {
+      vState = 'error'; renderVideo(); state();
+      blockedHelp(e, 'camera').then(function (h) { note('videoMsg', h, 'err'); });
+    });
+  }
+  function stopCamera() {
+    if (vState === 'recording') return;
+    if (stream) stream.getTracks().forEach(function (t) { t.stop(); });
+    stream = null; vState = 'off'; renderVideo(); state();
+  }
+  function startRec() {
+    if (!stream || vState !== 'on') return;
+    var type = MIMES.filter(function (t) { return MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(t); })[0] || '';
+    try { rec = new MediaRecorder(stream, type ? { mimeType: type, videoBitsPerSecond: 600000, audioBitsPerSecond: 64000 } : {}); }
+    catch (e) { note('videoMsg', 'Recording could not start in this browser.', 'err'); return; }
+    chunks = []; secs = 0; recType = (type || 'video/webm').split(';')[0]; recRef = cfg ? cfg.ref : '';
+    rec.ondataavailable = function (e) { if (e.data && e.data.size) chunks.push(e.data); };
+    rec.onstop = function () {
+      clearInterval(tick);
+      var blob = new Blob(chunks, { type: recType }); chunks = [];
+      sendTake(blob, recRef);
+    };
+    rec.start(1000);
+    vState = 'recording'; note('videoMsg', ''); renderVideo(); state();
+    tick = setInterval(function () {
+      secs++; var t = $('timer'); if (t) t.textContent = fmt(secs);
+      if (secs % 5 === 0) state();
+      var max = (cfg && +cfg.maxMin) || 20;
+      if (secs >= max * 60) { stopRec(); note('videoMsg', 'Recording stopped at ' + max + ' minutes.'); }
+    }, 1000);
+  }
+  function stopRec() { if (rec && rec.state !== 'inactive') { vState = 'sending'; renderVideo(); state(); rec.stop(); } }
+
+  function sendTake(blob, ref) {
+    var t = { id: 'r' + Date.now(), blob: blob, url: URL.createObjectURL(blob), status: 'Sending to Interview Hub…', ok: false, ref: ref };
+    takes.unshift(t); renderTakes();
+    var sent = blob.size && post({ type: 'ih-video', id: t.id, ref: ref, mime: blob.type, size: blob.size, blob: blob });
+    if (!sent) { t.status = 'Interview Hub isn’t connected, so it wasn’t saved. Download it, then use “Upload a video file” in the Stage 2 tab.'; t.err = true; }
+    else setTimeout(function () { if (t.status.indexOf('Sending') === 0) { t.status = 'Interview Hub didn’t confirm it got the file. Download a copy to be safe.'; t.err = true; renderTakes(); } }, 20000);
+    vState = stream ? 'on' : 'off'; renderVideo(); renderTakes(); state();
+  }
+  function renderTakes() {
+    show('takesCard', takes.length > 0);
+    $('takes').innerHTML = takes.map(function (t) {
+      return '<div class="take"><b>' + (t.blob.size / 1048576).toFixed(1) + ' MB</b><span class="' + (t.err ? '' : 'muted') + '" style="flex:1">' + esc(t.status) + '</span>' +
+        '<a class="btn ghost" href="' + t.url + '" download="interview-recording-' + t.id + (t.blob.type.indexOf('mp4') >= 0 ? '.mp4' : '.webm') + '">Download a copy</a></div>';
+    }).join('');
+  }
+
+  /* ---------- live transcript ---------- */
+  function renderTr() {
+    $('trCtl').innerHTML = trOn ? '<span class="dot"></span><span class="muted">Listening…</span><button class="ghost" id="trStop">■ Stop transcript</button>' : '<button id="trStart">🎙 Start transcript</button>';
+    var last = finals.length > 1500 ? '…' + finals.slice(-1500) : finals;
+    $('trText').innerHTML = last || interim ? esc(last) + (interim ? ' <span class="i">' + esc(interim) + '</span>' : '') : '<span class="muted">The transcript appears here and in Interview Hub.</span>';
+    var b = $('trText'); b.scrollTop = b.scrollHeight;
+  }
+  function startTr() {
+    show('trCard', true);
+    var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) { note('trMsg', 'Live transcript needs Google Chrome or Microsoft Edge.', 'err'); trState = 'error'; post({ type: 'ih-tr-end', reason: 'error' }); return; }
+    if (trOn) return;
+    sr = new SR(); sr.lang = (cfg && cfg.lang) || 'en-US'; sr.continuous = true; sr.interimResults = true;
+    trOn = true; trState = 'on'; note('trMsg', '');
+    var me = sr;
+    sr.onresult = function (e) {
+      var fin = '', inter = '';
+      for (var i = e.resultIndex; i < e.results.length; i++) { if (e.results[i].isFinal) fin += e.results[i][0].transcript; else inter += e.results[i][0].transcript; }
+      fin = fin.trim(); interim = inter;
+      if (fin) finals = (finals ? finals + ' ' : '') + fin;
+      post({ type: 'ih-tr', final: fin, interim: inter });
+      renderTr();
+    };
+    sr.onerror = function (e) {
+      if (e.error === 'no-speech' || e.error === 'aborted') return;
+      trOn = false; trState = 'error'; try { me.abort(); } catch (x) {}
+      renderTr(); state(); post({ type: 'ih-tr-end', reason: 'error' });
+      if (e.error === 'network') note('trMsg', 'The speech service could not be reached. Check the internet connection, then press Start transcript.', 'err');
+      else if (e.error === 'audio-capture') note('trMsg', 'No microphone was found, or another app is using it.', 'err');
+      else blockedHelp({ name: e.error }, 'microphone').then(function (h) { note('trMsg', h, 'err'); });
+    };
+    sr.onend = function () { if (trOn && sr === me) { try { me.start(); } catch (x) {} } };
+    try { sr.start(); } catch (x) { trOn = false; trState = 'error'; note('trMsg', 'The microphone could not start.', 'err'); }
+    renderTr(); state();
+  }
+  function stopTr(byUser) {
+    if (!trOn) return;
+    trOn = false; trState = 'off'; var s = sr; sr = null;
+    try { s.stop(); } catch (e) {}
+    if (interim) { post({ type: 'ih-tr', final: interim.trim(), interim: '' }); finals += ' ' + interim.trim(); interim = ''; }
+    if (byUser) post({ type: 'ih-tr-end', reason: 'user' });
+    renderTr(); state();
+  }
+
+  /* ---------- talking to Interview Hub ---------- */
+  function applyInit(m) {
+    cfg = m;
+    $('who').textContent = (m.candidate ? 'Candidate: ' + m.candidate : 'Connected to Interview Hub') + (vState === 'recording' && recRef && recRef !== m.ref ? ' (the current recording stays with the earlier candidate)' : '');
+    if (m.video) startCamera(); else if (vState !== 'recording' && vState !== 'sending') { stopCamera(); show('videoCard', false); }
+    if (m.transcript) startTr(); else { stopTr(false); show('trCard', false); }
+  }
+  window.addEventListener('message', function (e) {
+    var o = opener();
+    if (!o || e.source !== o || !APP_ORIGIN.test(e.origin)) return;
+    if (appOrigin && e.origin !== appOrigin) return;
+    var m = e.data; if (!m || typeof m !== 'object') return;
+    if (m.type === 'ih-init') { appOrigin = e.origin; clearInterval(readyTimer); applyInit(m); return; }
+    if (!appOrigin) return;
+    var t = takes.filter(function (x) { return x.id === m.id; })[0];
+    if (m.type === 'ih-got-video' && t) { t.status = 'Interview Hub got it and is saving it to Google Drive…'; t.err = false; renderTakes(); }
+    if (m.type === 'ih-saved' && t) { t.ok = !!m.ok; t.err = !m.ok; t.status = m.ok ? 'Saved to Google Drive ✓' : String(m.error || 'Not saved yet.') + ' Interview Hub keeps it for another try, and you can download a copy.'; renderTakes(); }
+  });
+
+  document.addEventListener('click', function (e) {
+    var id = e.target && e.target.id;
+    if (id === 'camBtn') startCamera();
+    else if (id === 'recBtn') startRec();
+    else if (id === 'stopBtn') stopRec();
+    else if (id === 'offBtn') stopCamera();
+    else if (id === 'trStart') startTr();
+    else if (id === 'trStop') stopTr(true);
+  });
+  window.addEventListener('beforeunload', function (e) {
+    if (vState === 'recording' || vState === 'sending' || takes.some(function (t) { return t.err; })) { e.preventDefault(); e.returnValue = ''; }
+  });
+  setInterval(function () {
+    if (appOrigin && !opener()) $('who').textContent = 'The Interview Hub window was closed. Download any recording you still need.';
+  }, 2000);
+
+  if (!opener()) { show('noOpener', true); $('who').textContent = 'Not connected'; return; }
+  var tries = 0;
+  readyTimer = setInterval(function () {
+    // Says "ready" only; it carries no data, so any page may hear it.
+    try { opener() && opener().postMessage({ type: 'ih-ready' }, '*'); } catch (e) {}
+    if (++tries > 300) { clearInterval(readyTimer); if (!appOrigin) { show('noOpener', true); $('who').textContent = 'Not connected'; } }
+  }, 400);
+})();
+</script>
+</body>
+</html>
